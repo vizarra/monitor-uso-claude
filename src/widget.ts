@@ -12,7 +12,7 @@ type SectionState =
   | { status: "noData" };
 
 interface Snapshot {
-  subscription?: SectionState;
+  estimate?: SectionState;
 }
 
 interface Settings {
@@ -27,8 +27,9 @@ const DRAG_THRESHOLD = 4;
 let showNumber = false;
 let lastSnapshot: Snapshot = {};
 
+// Porcentaje de tu presupuesto de 5 h (null si no hay presupuesto o datos).
 function sessionPercent(snapshot: Snapshot): number | null {
-  const section = snapshot.subscription;
+  const section = snapshot.estimate;
   if (section?.status !== "ok") return null;
   const metric = section.reading.metrics.find((m) => m.key === "session");
   if (!metric || metric.value.kind !== "percent" || !Number.isFinite(metric.value.value)) {

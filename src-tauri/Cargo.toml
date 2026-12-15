@@ -1,6 +1,6 @@
 [package]
 name = "monitor-uso-claude"
-version = "0.1.6"
+version = "0.2.0"
 description = "Monitor no oficial del uso de Claude en la bandeja del sistema"
 edition = "2021"
 license = "MIT"
@@ -30,7 +30,7 @@ tiny-skia = { version = "0.12", default-features = false, features = ["std", "si
 tauri-plugin-notification = "2"
 tauri-plugin-autostart = "2"
 # Actualizaciones solo al pulsar "Buscar actualizaciones". Sin `system-proxy`:
-# las features de reqwest se unifican y activaría el proxy también en la sonda.
+# las features de reqwest se unifican y activaría el proxy también en la API.
 tauri-plugin-updater = { version = "2", default-features = false, features = ["rustls-tls", "zip"] }
 
 [dev-dependencies]

@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
 // Tipos espejo de los de `src-tauri/src/providers/mod.rs` y `settings.rs`.
-type ProviderId = "subscription" | "tokens" | "api";
+type ProviderId = "estimate" | "tokens" | "api";
 
 type MetricValue =
   | { kind: "percent"; value: number }
@@ -17,16 +17,23 @@ interface Metric {
   resetsAtMs: number | null;
 }
 
+interface Note {
+  kind: "info" | "warning";
+  text: string;
+}
+
 type SectionState =
   | { status: "pending" }
-  | { status: "ok"; reading: { metrics: Metric[] }; updatedAtMs: number }
+  | { status: "ok"; reading: { metrics: Metric[]; notes: Note[] }; updatedAtMs: number }
   | { status: "noData"; reason: string; updatedAtMs: number };
 
 type Snapshot = Partial<Record<ProviderId, SectionState>>;
 
 interface Settings {
   intervalSecs: number;
-  showSubscription: boolean;
+  showEstimate: boolean;
+  sessionBudgetTokens: number | null;
+  weeklyBudgetTokens: number | null;
   showTokens: boolean;
   showApi: boolean;
   showPercentInIcon: boolean;
@@ -45,11 +52,11 @@ function parseWidgetSize(value: string | null): WidgetSize {
 }
 
 const TITLES: Record<ProviderId, string> = {
-  subscription: "Plan Pro/Max",
+  estimate: "Estimación (registros locales)",
   tokens: "Claude Code",
   api: "API",
 };
-const ORDER: ProviderId[] = ["subscription", "tokens", "api"];
+const ORDER: ProviderId[] = ["estimate", "tokens", "api"];
 
 const numberFmt = new Intl.NumberFormat("es-ES");
 const usdFmt = new Intl.NumberFormat("es-ES", { style: "currency", currency: "USD" });
@@ -114,11 +121,18 @@ function renderSection(id: ProviderId, state: SectionState): HTMLElement {
       list.append(el("dt", undefined, m.label));
       const dd = el("dd", undefined, formatValue(m.value));
       if (m.resetsAtMs !== null) {
-        dd.append(el("span", "muted", ` · reinicio ${dateTimeFmt.format(m.resetsAtMs)}`));
+        dd.append(el("span", "muted", ` · fin estimado ${dateTimeFmt.format(m.resetsAtMs)}`));
       }
       list.append(dd);
     }
     section.append(list);
+    // Los avisos (formato cambiado) van antes que las aclaraciones.
+    const notes = [...state.reading.notes].sort((a, b) =>
+      a.kind === b.kind ? 0 : a.kind === "warning" ? -1 : 1,
+    );
+    for (const note of notes) {
+      section.append(el("p", note.kind === "warning" ? "note warning" : "note", note.text));
+    }
   }
   section.append(el("p", "updated", `Actualizado a las ${timeFmt.format(state.updatedAtMs)}`));
   return section;
@@ -127,8 +141,8 @@ function renderSection(id: ProviderId, state: SectionState): HTMLElement {
 function isVisible(id: ProviderId): boolean {
   if (!settings) return true;
   switch (id) {
-    case "subscription":
-      return settings.showSubscription;
+    case "estimate":
+      return settings.showEstimate;
     case "tokens":
       return settings.showTokens;
     case "api":
@@ -166,7 +180,9 @@ function checkedRadio(name: string): string | null {
 
 function fillSettingsForm(s: Settings): void {
   checkRadio("interval", String(s.intervalSecs));
-  $<HTMLInputElement>("#show-subscription").checked = s.showSubscription;
+  $<HTMLInputElement>("#show-estimate").checked = s.showEstimate;
+  $<HTMLInputElement>("#budget-session").value = millionsText(s.sessionBudgetTokens);
+  $<HTMLInputElement>("#budget-weekly").value = millionsText(s.weeklyBudgetTokens);
   $<HTMLInputElement>("#show-tokens").checked = s.showTokens;
   $<HTMLInputElement>("#show-api").checked = s.showApi;
   $<HTMLInputElement>("#show-percent").checked = s.showPercentInIcon;
@@ -185,11 +201,70 @@ function parseThresholds(text: string): number[] {
     .filter((n) => Number.isInteger(n));
 }
 
+// Los presupuestos se escriben en millones de tokens ("40" o "12,5").
+function millionsText(tokens: number | null): string {
+  // Hasta tres decimales (miles de tokens), sin ceros sobrantes.
+  return tokens === null ? "" : String(Math.round(tokens / 1e3) / 1e3).replace(".", ",");
+}
+
+function parseMillions(text: string): number | null {
+  const value = Number.parseFloat(text.trim().replace(",", "."));
+  return Number.isFinite(value) && value > 0 ? Math.round(value * 1e6) : null;
+}
+
+// Si el campo no se ha tocado, se conserva el valor guardado tal cual: así
+// guardar otro ajuste nunca redondea ni borra el presupuesto.
+function readBudget(selector: string, saved: number | null): number | null {
+  const text = $<HTMLInputElement>(selector).value;
+  return text === millionsText(saved) ? saved : parseMillions(text);
+}
+
+interface Suggestion {
+  session: number | null;
+  weekly: number | null;
+}
+
+let suggestion: Suggestion = { session: null, weekly: null };
+
+async function refreshSuggestion(): Promise<void> {
+  const node = $<HTMLParagraphElement>("#budget-suggestion");
+  const button = $<HTMLButtonElement>("#use-suggestion");
+  try {
+    suggestion = await invoke<Suggestion>("get_budget_suggestion");
+  } catch {
+    suggestion = { session: null, weekly: null };
+  }
+  if (suggestion.session === null && suggestion.weekly === null) {
+    node.textContent =
+      "Hay menos de una semana de registros: no hay sugerencia. Fija el presupuesto a mano; mientras tanto solo se muestran los tokens.";
+    button.hidden = true;
+  } else {
+    const parts = [
+      suggestion.session !== null ? `5 h: ${millionsText(suggestion.session)} M` : null,
+      suggestion.weekly !== null ? `7 días: ${millionsText(suggestion.weekly)} M` : null,
+    ].filter((p) => p !== null);
+    node.textContent = `Sugerencia (lo máximo que has usado en las últimas 4 semanas): ${parts.join(" · ")}.`;
+    button.hidden = false;
+  }
+}
+
+async function useSuggestion(): Promise<void> {
+  if (suggestion.session !== null) {
+    $<HTMLInputElement>("#budget-session").value = millionsText(suggestion.session);
+  }
+  if (suggestion.weekly !== null) {
+    $<HTMLInputElement>("#budget-weekly").value = millionsText(suggestion.weekly);
+  }
+  await saveSettings();
+}
+
 function readSettingsForm(): Settings {
   return {
     // Si el intervalo guardado no está entre los botones, se conserva.
     intervalSecs: Number(checkedRadio("interval") ?? settings?.intervalSecs ?? 180),
-    showSubscription: $<HTMLInputElement>("#show-subscription").checked,
+    showEstimate: $<HTMLInputElement>("#show-estimate").checked,
+    sessionBudgetTokens: readBudget("#budget-session", settings?.sessionBudgetTokens ?? null),
+    weeklyBudgetTokens: readBudget("#budget-weekly", settings?.weeklyBudgetTokens ?? null),
     showTokens: $<HTMLInputElement>("#show-tokens").checked,
     showApi: $<HTMLInputElement>("#show-api").checked,
     showPercentInIcon: $<HTMLInputElement>("#show-percent").checked,
@@ -321,7 +396,10 @@ function toggleSettings(): void {
   $<HTMLButtonElement>("#toggle-settings").textContent = opening ? "←" : "⚙";
   $<HTMLButtonElement>("#toggle-settings").title = opening ? "Volver" : "Ajustes";
   showMessage("");
-  if (opening) void refreshKeyStatus();
+  if (opening) {
+    void refreshKeyStatus();
+    void refreshSuggestion();
+  }
 }
 
 // El cristal (Acrylic detrás y fondos translúcidos encima) solo se muestra
@@ -358,6 +436,7 @@ window.addEventListener("DOMContentLoaded", async () => {
   $<HTMLFormElement>("#settings").addEventListener("submit", (event) => event.preventDefault());
   $<HTMLButtonElement>("#save-key").addEventListener("click", () => void saveKey());
   $<HTMLButtonElement>("#clear-key").addEventListener("click", () => void clearKey());
+  $<HTMLButtonElement>("#use-suggestion").addEventListener("click", () => void useSuggestion());
   $<HTMLButtonElement>("#open-taskbar").addEventListener("click", () => {
     invoke("open_taskbar_settings").catch((e) => showMessage(String(e), true));
   });

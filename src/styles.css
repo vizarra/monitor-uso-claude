@@ -173,6 +173,24 @@ p {
   margin-top: 4px;
 }
 
+/* Aclaraciones y avisos de una sección (p. ej. qué cuenta la estimación). */
+.note {
+  font-size: 0.75rem;
+  color: var(--muted);
+  margin-top: 6px;
+}
+
+.note.warning {
+  color: #b45309;
+  font-weight: 600;
+}
+
+@media (prefers-color-scheme: dark) {
+  .note.warning {
+    color: #fbbf24;
+  }
+}
+
 footer {
   font-size: 0.75rem;
   color: var(--muted);

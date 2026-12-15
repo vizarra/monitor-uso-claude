@@ -1,8 +1,10 @@
-//! Alertas al cruzar umbrales de uso del plan.
+//! Alertas al cruzar umbrales de tu presupuesto (estimación a partir de los
+//! registros locales; no son los límites oficiales del plan).
 //!
 //! Cada umbral avisa una sola vez por ventana: la ventana se identifica por
 //! su hora de reinicio, así que al empezar una nueva se puede volver a
-//! avisar. Lo ya avisado se guarda en `state.json` para no repetir avisos al
+//! avisar. Los 7 días son una suma móvil sin reinicio, así que para ellos se
+//! usa la semana natural (`week_window_id`). Lo ya avisado se guarda en `state.json` para no repetir avisos al
 //! reiniciar la app.
 
 use serde::{Deserialize, Serialize};
@@ -36,18 +38,29 @@ pub struct Alert {
 impl Alert {
     pub fn title(&self) -> String {
         let what = match self.limit {
-            Limit::Session => "sesión de 5 h",
-            Limit::Weekly => "límite semanal",
+            Limit::Session => "5 h",
+            Limit::Weekly => "7 días",
         };
-        format!("Claude: {} % de la {what}", self.threshold)
+        format!("{} % de tu presupuesto de {what}", self.threshold)
     }
 
     pub fn body(&self) -> String {
         format!(
-            "Llevas un {} % de uso. Se avisa una sola vez por ventana.",
+            "Estimación a partir de los registros de Claude Code: llevas un {} % de tu presupuesto. No es el límite oficial del plan.",
             crate::icon::displayed_percent(self.percent)
         )
     }
+}
+
+/// Lunes 1970-01-05 00:00 UTC: los periodos semanales empiezan en lunes.
+const FIRST_MONDAY_MS: u64 = 4 * 24 * 60 * 60 * 1000;
+const WEEK_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+
+/// Identifica la semana natural (de lunes a domingo, UTC) por su final. Los
+/// avisos de 7 días se repiten como mucho una vez por umbral y semana.
+pub fn week_window_id(now_ms: u64) -> u64 {
+    let weeks = now_ms.saturating_sub(FIRST_MONDAY_MS) / WEEK_MS;
+    FIRST_MONDAY_MS + (weeks + 1) * WEEK_MS
 }
 
 /// Decide qué avisar y actualiza la lista de lo ya avisado.
@@ -163,7 +176,20 @@ mod tests {
             threshold: 80,
             percent: 82.4,
         };
-        assert_eq!(a.title(), "Claude: 80 % de la sesión de 5 h");
+        assert_eq!(a.title(), "80 % de tu presupuesto de 5 h");
         assert!(a.body().contains("83 %"));
+        assert!(a.body().contains("No es el límite oficial"));
+        assert!(!a.body().contains("  "), "sin espacios dobles");
+    }
+
+    #[test]
+    fn weekly_window_is_the_calendar_week() {
+        let day = 24 * 60 * 60 * 1000;
+        // 2026-09-21 fue lunes; 2026-09-27, domingo.
+        let monday = 1_758_412_800_000 + 365 * day; // 2026-09-21 00:00 UTC
+        let sunday_night = monday + 7 * day - 1;
+        assert_eq!(week_window_id(monday), week_window_id(sunday_night));
+        assert_eq!(week_window_id(monday), monday + 7 * day);
+        assert_ne!(week_window_id(monday), week_window_id(monday + 7 * day));
     }
 }
