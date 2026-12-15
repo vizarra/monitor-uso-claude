@@ -56,9 +56,16 @@ impl WidgetSize {
 pub struct Settings {
     /// Segundos entre sondeos (60 como mínimo).
     pub interval_secs: u64,
-    pub show_subscription: bool,
+    /// Sección de la estimación. El alias lee los ajustes de la v0.1.x,
+    /// cuando la sección era la del plan.
+    #[serde(alias = "showSubscription")]
+    pub show_estimate: bool,
     pub show_tokens: bool,
     pub show_api: bool,
+    /// Presupuesto de referencia (tokens) de una ventana de 5 h; `None` = sin fijar.
+    pub session_budget_tokens: Option<u64>,
+    /// Presupuesto de referencia (tokens) de 7 días; `None` = sin fijar.
+    pub weekly_budget_tokens: Option<u64>,
     /// Muestra el porcentaje en el centro del icono de la bandeja.
     pub show_percent_in_icon: bool,
     /// Porcentajes (1–100) a los que se avisa con una notificación; vacío = sin alertas.
@@ -78,9 +85,11 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             interval_secs: DEFAULT_INTERVAL.as_secs(),
-            show_subscription: true,
+            show_estimate: true,
             show_tokens: true,
             show_api: true,
+            session_budget_tokens: None,
+            weekly_budget_tokens: None,
             show_percent_in_icon: false,
             alert_thresholds: vec![80, 95],
             launch_at_login: false,
@@ -100,6 +109,9 @@ impl Settings {
         self.alert_thresholds.sort_unstable();
         self.alert_thresholds.dedup();
         self.alert_thresholds.truncate(MAX_THRESHOLDS);
+        // Un presupuesto de 0 tokens no tiene sentido: equivale a no fijarlo.
+        self.session_budget_tokens = self.session_budget_tokens.filter(|&b| b > 0);
+        self.weekly_budget_tokens = self.weekly_budget_tokens.filter(|&b| b > 0);
         self
     }
 
@@ -112,9 +124,6 @@ impl Settings {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PersistedState {
-    /// Último reinicio conocido de la ventana de 5 h (ms Unix). Permite saber
-    /// al arrancar si la ventana sigue abierta sin tener que sondear.
-    pub last_session_reset_ms: Option<u64>,
     /// Alertas ya mostradas, para no repetirlas al reiniciar la app.
     pub fired_alerts: Vec<Fired>,
     /// Última posición del mini-widget (píxeles físicos).
@@ -255,13 +264,13 @@ mod tests {
             interval_secs: 300,
             show_api: false,
             show_percent_in_icon: true,
+            session_budget_tokens: Some(40_000_000),
             ..Settings::default()
         };
         store.save_settings(&settings).expect("guardar");
         assert_eq!(store.load_settings(), settings);
 
         let state = PersistedState {
-            last_session_reset_ms: Some(1_790_000_000_000),
             widget_position: Some((-100, 200)),
             ..PersistedState::default()
         };
@@ -321,5 +330,40 @@ mod tests {
         assert_eq!(clamp(60), 60);
         assert_eq!(clamp(600), 600);
         assert_eq!(clamp(100_000), 3600);
+    }
+
+    #[test]
+    fn settings_from_v0_1_are_kept() {
+        // La v0.1.x guardaba `showSubscription` y el último reinicio de la ventana.
+        let tmp = TempDir::new("legacy");
+        fs::create_dir_all(&tmp.0).expect("dir");
+        fs::write(
+            tmp.0.join(SETTINGS_FILE),
+            r#"{"showSubscription": false, "intervalSecs": 300}"#,
+        )
+        .expect("escribir");
+        fs::write(
+            tmp.0.join(STATE_FILE),
+            r#"{"lastSessionResetMs": 1790000000000, "widgetPosition": [1, 2]}"#,
+        )
+        .expect("escribir");
+        let store = Store::at(tmp.0.clone());
+        let settings = store.load_settings();
+        assert!(!settings.show_estimate);
+        assert_eq!(settings.interval_secs, 300);
+        assert_eq!(settings.session_budget_tokens, None);
+        assert_eq!(store.load_state().widget_position, Some((1, 2)));
+    }
+
+    #[test]
+    fn zero_budget_means_unset() {
+        let s = Settings {
+            session_budget_tokens: Some(0),
+            weekly_budget_tokens: Some(5),
+            ..Settings::default()
+        }
+        .normalized();
+        assert_eq!(s.session_budget_tokens, None);
+        assert_eq!(s.weekly_budget_tokens, Some(5));
     }
 }

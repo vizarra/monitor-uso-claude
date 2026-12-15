@@ -6,58 +6,31 @@
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
 pub mod api;
 pub mod claude_dir;
-pub mod subscription;
+pub mod estimate;
 pub mod time;
 pub mod tokens;
+pub mod usage_log;
 
-/// Duración de la ventana de sesión del plan: 5 h.
+/// Duración de una ventana de 5 h.
 pub const SESSION_WINDOW_MS: u64 = 5 * 60 * 60 * 1000;
-
-/// Estado que comparten los proveedores y la app. Usa atómicos (valores que
-/// varios hilos leen y escriben sin cerrojo) porque son datos sueltos.
-#[derive(Default)]
-pub struct Shared {
-    /// Reinicio de la ventana de 5 h según la última sonda (ms Unix; 0 = desconocido).
-    session_reset_ms: AtomicU64,
-    /// El usuario ha pulsado "Recargar datos": la próxima sonda se hace aunque esté en pausa.
-    probe_requested: AtomicBool,
-}
-
-impl Shared {
-    pub fn session_reset_ms(&self) -> Option<u64> {
-        match self.session_reset_ms.load(Ordering::Relaxed) {
-            0 => None,
-            ms => Some(ms),
-        }
-    }
-
-    pub fn set_session_reset_ms(&self, reset: Option<u64>) {
-        self.session_reset_ms
-            .store(reset.unwrap_or(0), Ordering::Relaxed);
-    }
-
-    pub fn request_probe(&self) {
-        self.probe_requested.store(true, Ordering::Relaxed);
-    }
-
-    /// Devuelve si había una petición manual y la consume.
-    pub fn take_probe_request(&self) -> bool {
-        self.probe_requested.swap(false, Ordering::Relaxed)
-    }
-}
+/// Una semana.
+pub const WEEK_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+/// Historial de los registros que se guarda en memoria: 4 semanas, para
+/// sugerir el presupuesto.
+pub const HISTORY_MS: u64 = 4 * WEEK_MS;
 
 /// Identificador de cada fuente. También es la clave de su sección en la ventana.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ProviderId {
-    Subscription,
+    /// Estimación a partir de los registros locales (ventana de 5 h y 7 días).
+    Estimate,
     Tokens,
     Api,
 }
@@ -92,9 +65,50 @@ pub struct Metric {
 #[serde(rename_all = "camelCase")]
 pub struct Reading {
     pub metrics: Vec<Metric>,
+    /// Avisos y aclaraciones que la ventana muestra bajo las métricas.
+    pub notes: Vec<Note>,
+}
+
+/// Tipo de nota: una aclaración o un aviso que pide atención.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NoteKind {
+    Info,
+    Warning,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Note {
+    pub kind: NoteKind,
+    pub text: &'static str,
+}
+
+impl Note {
+    pub fn info(text: &'static str) -> Self {
+        Self {
+            kind: NoteKind::Info,
+            text,
+        }
+    }
+
+    pub fn warning(text: &'static str) -> Self {
+        Self {
+            kind: NoteKind::Warning,
+            text,
+        }
+    }
 }
 
 impl Reading {
+    /// Lectura sin notas.
+    pub fn new(metrics: Vec<Metric>) -> Self {
+        Self {
+            metrics,
+            notes: Vec::new(),
+        }
+    }
+
     /// Busca una métrica por su clave.
     pub fn metric(&self, key: &str) -> Option<&Metric> {
         self.metrics.iter().find(|m| m.key == key)
@@ -185,14 +199,12 @@ mod tests {
 
     #[test]
     fn state_serializes_with_status_tag() {
-        let reading = Reading {
-            metrics: vec![Metric {
-                key: "session",
-                label: "Sesión 5 h",
-                value: MetricValue::Percent(42.0),
-                resets_at_ms: None,
-            }],
-        };
+        let reading = Reading::new(vec![Metric {
+            key: "session",
+            label: "5 h: % de tu presupuesto",
+            value: MetricValue::Percent(42.0),
+            resets_at_ms: None,
+        }]);
         let json =
             serde_json::to_value(SectionState::from_result(Ok(reading), 7)).expect("serializa");
         assert_eq!(json["status"], "ok");

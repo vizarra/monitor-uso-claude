@@ -50,11 +50,3 @@ pub fn modified_ms(meta: &fs::Metadata) -> Option<u64> {
     let d = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
     u64::try_from(d.as_millis()).ok()
 }
-
-/// Última vez que Claude Code escribió en algún JSONL: indica actividad.
-pub fn last_activity_ms() -> Option<u64> {
-    collect_jsonl(&projects_dir()?)
-        .iter()
-        .filter_map(|p| modified_ms(&fs::metadata(p).ok()?))
-        .max()
-}

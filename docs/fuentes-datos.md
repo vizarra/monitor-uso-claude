@@ -4,79 +4,30 @@ Resultado de la investigación inicial (2026-09-25). Todos los ejemplos son sint
 
 | Fuente | Oficial | Verificada en | Viabilidad |
 | --- | --- | --- | --- |
-| Suscripción (límites 5 h y 7 días) | No | Windows | Windows y Linux: archivo. macOS: llavero, sin verificar |
-| Tokens de Claude Code | No (formato interno) | Windows | Las tres plataformas, misma ruta |
-| API de uso y costes | Sí | Documentación | Independiente de la plataforma; exige cuenta de organización |
+| Registros de Claude Code (JSONL) | No (formato interno) | Windows | Las tres plataformas, misma ruta |
+| API de uso y costes (Admin API) | Sí | Documentación | Independiente de la plataforma; exige cuenta de organización |
+
+> **Desde la v0.2.0 la app no lee las credenciales de Claude Code ni hace ninguna petición con ellas.** Hasta la v0.1.6 leía el token OAuth de `~/.claude/.credentials.json` (o del llavero en macOS) y hacía una petición mínima a `/v1/messages` para leer las cabeceras de límites del plan. Ese método de acceso no se admite y se retiró: los porcentajes pasan a ser una estimación sobre los registros locales (sección 1).
 
 ---
 
-## 1. Suscripción: cabeceras de rate limit
+## 1. Estimación a partir de los registros
 
-### Credenciales
+Los registros (sección 2) solo traen tokens y hora de cada respuesta de Claude Code en este equipo. No traen ningún dato de los límites del plan: Anthropic no los publica en tokens. Por eso la app calcula:
 
-- **Windows y Linux:** archivo `~/.claude/.credentials.json`.
-- **macOS:** llavero del sistema, entrada genérica con servicio `Claude Code-credentials` (el valor es el mismo JSON). No verificado: hay que probarlo en un Mac.
+- **Ventana de 5 h:** agrupa las respuestas ordenadas por hora. Una ventana empieza con la primera respuesta posterior al cierre de la anterior y dura 5 h. Está abierta si la hora actual cae dentro. Es una aproximación de la ventana del plan, cuyo inicio real no se conoce.
+- **Últimos 7 días:** suma móvil de las respuestas en `(ahora − 7 d, ahora]`.
+- **Tokens que cuentan:** todos los de cada respuesta deduplicada (entrada, salida, escritura y lectura de caché).
+- **Porcentaje:** tokens ÷ **presupuesto que fija el usuario** × 100. Puede pasar de 100 (el icono lo limita).
+- **Sugerencia de presupuesto:** con al menos 7 días entre la respuesta más antigua del historial (4 semanas como máximo) y ahora, el máximo de una ventana de 5 h y el máximo de la suma de cualquier periodo de 7 días. Con menos, no se sugiere nada.
 
-Estructura (solo nombres y tipos):
+**Qué no ve:** el uso de claude.ai, de la app de escritorio, del móvil y de Claude Code en otros equipos, aunque comparten el límite del plan.
 
-```
-claudeAiOauth: object
-  accessToken: string           ← el único campo que se usa; nunca se registra
-  refreshToken: string          ← no se usa: la app no refresca el token
-  expiresAt: number             (milisegundos Unix)
-  refreshTokenExpiresAt: number (milisegundos Unix)
-  scopes: string[]
-  subscriptionType: string      (p. ej. "pro")
-  rateLimitTier: string
-```
-
-Si `expiresAt` ya pasó, el proveedor devuelve "sin datos" con el aviso "abre Claude Code para renovar la sesión". La app no refresca el token: sería escribir credenciales.
-
-### Petición de la sonda
-
-```
-POST https://api.anthropic.com/v1/messages
-authorization: Bearer <OAUTH_TOKEN>
-anthropic-version: 2023-06-01
-anthropic-beta: oauth-2025-04-20
-content-type: application/json
-
-{"model": "claude-haiku-4-5-20251001", "max_tokens": 1, "messages": [{"role": "user", "content": "."}]}
-```
-
-Consume una cantidad mínima de la cuota; por eso se hace como mucho una vez por intervalo.
-
-**Cuidado:** como cuenta como uso, una sonda con la ventana de 5 h cerrada abre una nueva. Por eso la app solo sondea si la ventana sigue abierta, si Claude Code ha escrito en sus JSONL después del cierre o si el usuario pulsa ⟳ "Recargar datos".
-
-### Cabeceras de la respuesta (HTTP 200)
-
-Valores de ejemplo sintéticos:
-
-| Cabecera | Ejemplo | Significado |
-| --- | --- | --- |
-| `anthropic-ratelimit-unified-5h-utilization` | `0.42` | Fracción usada de la ventana de 5 h (0–1). Porcentaje = valor × 100, redondeado hacia arriba al mostrarlo (como claude.ai) |
-| `anthropic-ratelimit-unified-5h-reset` | `1790000000` | Reinicio de la ventana de 5 h (segundos Unix) |
-| `anthropic-ratelimit-unified-5h-status` | `allowed` | Estado de la ventana de 5 h |
-| `anthropic-ratelimit-unified-7d-utilization` | `0.61` | Fracción usada del límite semanal (0–1) |
-| `anthropic-ratelimit-unified-7d-reset` | `1790500000` | Reinicio semanal (segundos Unix) |
-| `anthropic-ratelimit-unified-7d-status` | `allowed` | Estado del límite semanal |
-| `anthropic-ratelimit-unified-status` | `allowed` | Estado global |
-| `anthropic-ratelimit-unified-reset` | `1790000000` | Reinicio del límite que manda ahora |
-| `anthropic-ratelimit-unified-representative-claim` | `five_hour` | Qué límite es el más restrictivo ahora |
-| `anthropic-ratelimit-unified-fallback-percentage` | `0.5` | Sin uso previsto |
-| `anthropic-ratelimit-unified-overage-status` | `rejected` | Estado del uso extra |
-| `anthropic-ratelimit-unified-overage-disabled-reason` | `org_level_disabled` | Motivo si el uso extra está desactivado |
-
-Notas para el parser:
-
-- Solo se observó `allowed` como estado. Otros valores posibles (p. ej. al agotar el límite) no se han visto: se tratan como texto y se muestran tal cual.
-- Si falta `5h-utilization` o `7d-utilization`, esa métrica queda "sin datos"; la otra sigue mostrándose.
-- Un valor mayor que 1 se muestra como 100 %.
-- Con HTTP 401 el token no vale (caducado o revocado); con 429 las cabeceras pueden seguir presentes y deben leerse igual.
+**Detección de cambios de formato** (`usage_log.rs`): entre las últimas 200 líneas leídas se cuentan cuántas hay, las que parecen del asistente (`"type":"assistant"`) y las que el parser entiende. Se avisa si hay al menos 50 líneas y ninguna se entiende, o al menos 20 del asistente y se entienden menos de la mitad.
 
 ---
 
-## 2. Tokens: JSONL de Claude Code
+## 2. Registros: JSONL de Claude Code
 
 ### Ubicación
 

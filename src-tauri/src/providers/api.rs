@@ -194,24 +194,22 @@ fn reading(usage: &UsageTotals, cost_cents: f64) -> Reading {
         value: MetricValue::Tokens(value),
         resets_at_ms: None,
     };
-    Reading {
-        metrics: vec![
-            Metric {
-                key: "cost",
-                label: "Coste del mes",
-                value: MetricValue::UsdCents(cost_cents),
-                resets_at_ms: None,
-            },
-            tokens("total", "Tokens del mes", usage.total()),
-            tokens("input", "Entrada", usage.input),
-            tokens("output", "Salida", usage.output),
-            tokens(
-                "cache",
-                "Caché (escritura + lectura)",
-                usage.cache_creation.saturating_add(usage.cache_read),
-            ),
-        ],
-    }
+    Reading::new(vec![
+        Metric {
+            key: "cost",
+            label: "Coste del mes",
+            value: MetricValue::UsdCents(cost_cents),
+            resets_at_ms: None,
+        },
+        tokens("total", "Tokens del mes", usage.total()),
+        tokens("input", "Entrada", usage.input),
+        tokens("output", "Salida", usage.output),
+        tokens(
+            "cache",
+            "Caché (escritura + lectura)",
+            usage.cache_creation.saturating_add(usage.cache_read),
+        ),
+    ])
 }
 
 // --- Proveedor --------------------------------------------------------------

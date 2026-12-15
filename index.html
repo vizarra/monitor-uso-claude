@@ -46,14 +46,31 @@
 
         <fieldset>
           <legend>Secciones visibles</legend>
-          <label><input type="checkbox" id="show-subscription" /> Plan Pro/Max</label>
+          <label><input type="checkbox" id="show-estimate" /> Estimación (registros locales)</label>
           <label><input type="checkbox" id="show-tokens" /> Claude Code</label>
           <label><input type="checkbox" id="show-api" /> API</label>
         </fieldset>
 
         <fieldset>
+          <legend>Presupuesto de referencia</legend>
+          <p class="hint">El porcentaje es de <strong>tu presupuesto</strong>, no del límite oficial del plan (que no se puede conocer desde aquí). En millones de tokens de Claude Code; vacío para ver solo los tokens.</p>
+          <label class="row">
+            Ventana de 5 h
+            <input id="budget-session" type="text" inputmode="decimal" placeholder="—" size="6" />
+            M
+          </label>
+          <label class="row">
+            Últimos 7 días
+            <input id="budget-weekly" type="text" inputmode="decimal" placeholder="—" size="6" />
+            M
+          </label>
+          <p id="budget-suggestion" class="hint">…</p>
+          <button id="use-suggestion" type="button" class="link" hidden>Usar la sugerencia</button>
+        </fieldset>
+
+        <fieldset>
           <legend>Icono</legend>
-          <label><input type="checkbox" id="show-percent" /> Mostrar el porcentaje en el icono</label>
+          <label><input type="checkbox" id="show-percent" /> Mostrar el porcentaje (de tu presupuesto de 5 h) en el icono</label>
         </fieldset>
 
         <fieldset>
@@ -63,7 +80,7 @@
             <input id="alert-thresholds" type="text" inputmode="numeric" placeholder="80, 95" size="8" />
             %
           </label>
-          <p class="hint">Hasta tres valores separados por comas; vacío para no avisar. Un aviso por ventana.</p>
+          <p class="hint">Porcentajes de tu presupuesto. Hasta tres valores separados por comas; vacío para no avisar. Un aviso por ventana de 5 h y por semana.</p>
         </fieldset>
 
         <fieldset>

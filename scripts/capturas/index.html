@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Monitor de uso de Claude</title>
+    <link rel="stylesheet" href="/src/styles.css" />
+    <!-- Chrome headless no baja de ~500 px de ancho: se fija el de la ventana real. -->
+    <style>html, body { width: 320px; overflow: hidden; }</style>
+    <script type="module" src="/scripts/capturas/mock.ts"></script>
+  </head>
+  <body>
+    <main>
+      <header>
+        <h1 id="title">Uso de Claude</h1>
+        <div class="actions">
+          <button id="refresh" type="button" title="Recargar datos" aria-label="Recargar datos">⟳</button>
+          <button id="toggle-settings" type="button" title="Ajustes" aria-label="Ajustes">⚙</button>
+        </div>
+      </header>
+
+      <div id="pin-hint" class="hint-box" hidden>
+        <p>¿No ves el icono en la barra de tareas? Windows esconde los iconos nuevos en el desplegable (^).</p>
+        <div class="row">
+          <button id="open-taskbar" type="button">Abrir configuración</button>
+          <button id="dismiss-pin-hint" type="button" class="link">No volver a mostrar</button>
+        </div>
+        <p class="hint">Lo más fiable: arrastra el anillo desde el desplegable (^) y suéltalo justo al lado de los iconos de red o sonido. También puedes activarlo en «Otros iconos de la bandeja del sistema», aunque en Windows 11 no siempre funciona.</p>
+      </div>
+
+      <div id="sections"></div>
+
+      <form id="settings" hidden>
+        <fieldset>
+          <legend>Consulta</legend>
+          <p class="hint">Cada cuántos minutos:</p>
+          <div class="segmented" role="radiogroup" aria-label="Intervalo de consulta en minutos">
+            <label><input type="radio" name="interval" value="60" /><span>1</span></label>
+            <label><input type="radio" name="interval" value="120" /><span>2</span></label>
+            <label><input type="radio" name="interval" value="180" /><span>3</span></label>
+            <label><input type="radio" name="interval" value="300" /><span>5</span></label>
+            <label><input type="radio" name="interval" value="600" /><span>10</span></label>
+            <label><input type="radio" name="interval" value="900" /><span>15</span></label>
+            <label><input type="radio" name="interval" value="1800" /><span>30</span></label>
+            <label><input type="radio" name="interval" value="3600" /><span>60</span></label>
+          </div>
+        </fieldset>
+
+        <fieldset>
+          <legend>Secciones visibles</legend>
+          <label><input type="checkbox" id="show-estimate" /> Estimación (registros locales)</label>
+          <label><input type="checkbox" id="show-tokens" /> Claude Code</label>
+          <label><input type="checkbox" id="show-api" /> API</label>
+        </fieldset>
+
+        <fieldset>
+          <legend>Presupuesto de referencia</legend>
+          <p class="hint">El porcentaje es de <strong>tu presupuesto</strong>, no del límite oficial del plan (que no se puede conocer desde aquí). En millones de tokens de Claude Code; vacío para ver solo los tokens.</p>
+          <label class="row">
+            Ventana de 5 h
+            <input id="budget-session" type="text" inputmode="decimal" placeholder="—" size="6" />
+            M
+          </label>
+          <label class="row">
+            Últimos 7 días
+            <input id="budget-weekly" type="text" inputmode="decimal" placeholder="—" size="6" />
+            M
+          </label>
+          <p id="budget-suggestion" class="hint">…</p>
+          <button id="use-suggestion" type="button" class="link" hidden>Usar la sugerencia</button>
+        </fieldset>
+
+        <fieldset>
+          <legend>Icono</legend>
+          <label><input type="checkbox" id="show-percent" /> Mostrar el porcentaje (de tu presupuesto de 5 h) en el icono</label>
+        </fieldset>
+
+        <fieldset>
+          <legend>Alertas</legend>
+          <label class="row">
+            Avisar al llegar al
+            <input id="alert-thresholds" type="text" inputmode="numeric" placeholder="80, 95" size="8" />
+            %
+          </label>
+          <p class="hint">Porcentajes de tu presupuesto. Hasta tres valores separados por comas; vacío para no avisar. Un aviso por ventana de 5 h y por semana.</p>
+        </fieldset>
+
+        <fieldset>
+          <legend>Sistema</legend>
+          <label><input type="checkbox" id="launch-at-login" /> Arrancar al iniciar sesión</label>
+          <label><input type="checkbox" id="show-widget" /> Mini-widget flotante (para otras pantallas)</label>
+          <label><input type="checkbox" id="show-percent-widget" /> Mostrar el porcentaje en el widget</label>
+          <p class="hint">Tamaño del widget:</p>
+          <div class="segmented" role="radiogroup" aria-label="Tamaño del widget">
+            <label><input type="radio" name="widget-size" value="mini" /><span>Mini</span></label>
+            <label><input type="radio" name="widget-size" value="small" /><span>Pequeño</span></label>
+            <label><input type="radio" name="widget-size" value="medium" /><span>Mediano</span></label>
+            <label><input type="radio" name="widget-size" value="large" /><span>Grande</span></label>
+          </div>
+        </fieldset>
+
+        <fieldset>
+          <legend>API (Admin key)</legend>
+          <p class="hint">Solo para cuentas de organización. La clave se guarda en el llavero del sistema.</p>
+          <p id="key-status" class="hint">Comprobando…</p>
+          <div class="row">
+            <input id="admin-key" type="password" autocomplete="off" spellcheck="false" placeholder="sk-ant-admin…" />
+            <button id="save-key" type="button">Guardar</button>
+          </div>
+          <button id="clear-key" type="button" class="link" hidden>Borrar la clave</button>
+        </fieldset>
+
+        <fieldset>
+          <legend>Acerca de</legend>
+          <p class="hint">Versión <span id="app-version">…</span> · por vizarra</p>
+          <button id="open-repo" type="button" class="link">github.com/vizarra/monitor-uso-claude</button>
+          <div class="row">
+            <button id="check-update" type="button">Buscar actualizaciones</button>
+            <button id="install-update" type="button" hidden>Instalar y reiniciar</button>
+          </div>
+          <p id="update-status" class="hint" role="status"></p>
+          <p class="hint">Proyecto personal no oficial, sin relación con Anthropic.</p>
+        </fieldset>
+
+        <p id="settings-message" class="message" role="status"></p>
+      </form>
+
+      <footer>Herramienta personal no oficial</footer>
+    </main>
+  </body>
+</html>

@@ -169,16 +169,16 @@ mod tests {
     struct Counting(Arc<AtomicUsize>);
     impl Provider for Counting {
         fn id(&self) -> ProviderId {
-            ProviderId::Subscription
+            ProviderId::Estimate
         }
         fn fetch(&self) -> FetchFuture<'_> {
             self.0.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async { Ok(Reading { metrics: vec![] }) })
+            Box::pin(async { Ok(Reading::new(vec![])) })
         }
     }
 
     fn empty() -> Reading {
-        Reading { metrics: vec![] }
+        Reading::new(vec![])
     }
 
     #[test]
@@ -207,14 +207,14 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn failures_are_isolated_per_provider() {
         let providers: Vec<Arc<dyn Provider>> = vec![
-            Arc::new(Fixed(ProviderId::Subscription, Ok(empty()))),
+            Arc::new(Fixed(ProviderId::Estimate, Ok(empty()))),
             Arc::new(Panics),
             Arc::new(Hangs),
         ];
         let snap = poll_all(&providers).await;
 
         assert!(matches!(
-            snap[&ProviderId::Subscription],
+            snap[&ProviderId::Estimate],
             SectionState::Ok { .. }
         ));
         assert!(matches!(

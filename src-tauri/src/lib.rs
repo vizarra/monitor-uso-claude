@@ -26,9 +26,11 @@ use tokio::sync::Notify;
 use alerts::Limit;
 use icon::IconValue;
 use providers::api::ApiProvider;
-use providers::subscription::SubscriptionProvider;
+use providers::claude_dir::projects_dir;
+use providers::estimate::{Budgets, EstimateProvider, Suggestion};
 use providers::tokens::TokensProvider;
-use providers::{now_ms, MetricValue, Provider, ProviderId, SectionState, Shared};
+use providers::usage_log::shared_scanner;
+use providers::{now_ms, MetricValue, Provider, ProviderId, SectionState};
 use scheduler::{IntervalHandle, Scheduler, Snapshot};
 use settings::{PersistedState, Settings, Store, WidgetSize};
 
@@ -49,7 +51,8 @@ const BLUR_GRACE: Duration = Duration::from_millis(150);
 struct AppState {
     snapshot: Mutex<Snapshot>,
     refresh: Arc<Notify>,
-    shared: Arc<Shared>,
+    /// Presupuestos de referencia y sugerencias, compartidos con la estimación.
+    budgets: Arc<Budgets>,
     last_hidden: Mutex<Option<Instant>>,
     /// Posición de la ventana de detalle al cerrarla, para reabrirla ahí
     /// cuando no se abre desde el icono (menú "Abrir" o widget).
@@ -57,8 +60,8 @@ struct AppState {
     settings: Mutex<Settings>,
     store: Store,
     interval: IntervalHandle,
-    /// Estado que se guarda en disco (último reinicio, alertas avisadas,
-    /// posición del widget). Se escribe solo cuando cambia.
+    /// Estado que se guarda en disco (alertas avisadas, posición del
+    /// widget). Se escribe solo cuando cambia.
     persisted: Mutex<PersistedState>,
     /// Tamaño del icono en píxeles, calculado al arrancar.
     icon_size: AtomicU32,
@@ -105,12 +108,29 @@ async fn save_settings(app: AppHandle, settings: Settings) -> Result<Settings, S
         .save_settings(&settings)
         .map_err(|_| "no se pudieron guardar los ajustes".to_string())?;
     state.interval.set(settings.interval());
+    let budgets_changed = settings.session_budget_tokens != previous.session_budget_tokens
+        || settings.weekly_budget_tokens != previous.weekly_budget_tokens;
+    state.budgets.set(
+        settings.session_budget_tokens,
+        settings.weekly_budget_tokens,
+    );
     *lock(&state.settings) = settings.clone();
+    if budgets_changed {
+        // El porcentaje depende del presupuesto: se recalcula cuanto antes.
+        state.refresh.notify_one();
+    }
     let snapshot = lock(&state.snapshot).clone();
     update_tray(&app, &snapshot);
     sync_widget(&app, &settings);
     let _ = app.emit(SETTINGS_EVENT, &settings);
     Ok(settings)
+}
+
+/// Presupuesto sugerido a partir del historial (vacío si hay menos de una
+/// semana de registros).
+#[tauri::command]
+fn get_budget_suggestion(state: tauri::State<'_, AppState>) -> Suggestion {
+    state.budgets.suggestion()
 }
 
 fn apply_autostart(app: &AppHandle, enable: bool) -> Result<(), String> {
@@ -220,7 +240,7 @@ async fn set_admin_key(app: AppHandle, key: String) -> Result<(), String> {
         .await
         .map_err(|_| "error interno".to_string())?
         .map_err(|e| e.0)?;
-    // Datos de la API cuanto antes (sin forzar la sonda de límites).
+    // Datos de la API cuanto antes.
     app.state::<AppState>().refresh.notify_one();
     Ok(())
 }
@@ -235,16 +255,15 @@ async fn clear_admin_key(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-/// "Recargar datos": fuerza la sonda aunque esté en pausa y adelanta el sondeo
-/// (el scheduler respeta igualmente el mínimo de 60 s).
+/// "Recargar datos": vuelve a leer los registros y la API cuanto antes (el
+/// scheduler respeta igualmente el mínimo de 60 s).
 fn request_refresh(state: &AppState) {
-    state.shared.request_probe();
     state.refresh.notify_one();
 }
 
-/// Porcentaje de la sesión de 5 h, si hay un dato válido.
+/// Porcentaje de tu presupuesto en la ventana de 5 h, si hay presupuesto y datos.
 fn session_percent(snapshot: &Snapshot) -> Option<f64> {
-    let metric = match snapshot.get(&ProviderId::Subscription) {
+    let metric = match snapshot.get(&ProviderId::Estimate) {
         Some(SectionState::Ok { reading, .. }) => reading.metric("session")?,
         _ => return None,
     };
@@ -276,24 +295,41 @@ fn short_tokens(n: u64) -> String {
     text.replace('.', ",")
 }
 
-/// Texto del tooltip del icono: resumen de sesión, semana y Claude Code. Los
-/// porcentajes se redondean igual que el umbral de color del anillo.
+/// Texto del tooltip del icono. Deja claro que es una estimación local y qué
+/// no cuenta. Los porcentajes se redondean igual que el anillo.
 fn tooltip_text(snapshot: &Snapshot) -> String {
-    let mut lines = vec!["Uso de Claude".to_string()];
-    lines.push(match session_percent(snapshot) {
-        Some(p) => format!("Sesión 5 h: {} %", icon::displayed_percent(p)),
-        None => "Sesión 5 h: sin datos".to_string(),
-    });
-    if let Some(MetricValue::Percent(p)) =
-        metric_value(snapshot, ProviderId::Subscription, "weekly")
-    {
-        lines.push(format!("Semana: {} %", icon::displayed_percent(p)));
+    let mut lines = vec!["Estimación".to_string()];
+    let session = match session_percent(snapshot) {
+        Some(p) => Some(format!(
+            "5 h: {} % de tu presupuesto",
+            icon::displayed_percent(p)
+        )),
+        None => match metric_value(snapshot, ProviderId::Estimate, "sessionTokens") {
+            Some(MetricValue::Tokens(n)) => Some(format!("5 h: {} tokens", short_tokens(n))),
+            _ => None,
+        },
+    };
+    lines.push(session.unwrap_or_else(|| "5 h: sin datos".to_string()));
+    match metric_value(snapshot, ProviderId::Estimate, "weekly") {
+        Some(MetricValue::Percent(p)) => lines.push(format!(
+            "7 días: {} % de tu presupuesto",
+            icon::displayed_percent(p)
+        )),
+        _ => {
+            if let Some(MetricValue::Tokens(n)) =
+                metric_value(snapshot, ProviderId::Estimate, "weeklyTokens")
+            {
+                lines.push(format!("7 días: {} tokens", short_tokens(n)));
+            }
+        }
     }
-    if let Some(MetricValue::Tokens(n)) = metric_value(snapshot, ProviderId::Tokens, "total") {
-        lines.push(format!("Claude Code: {} tokens", short_tokens(n)));
-    }
+    lines.push(TOOLTIP_SCOPE.to_string());
     lines.join("\n")
 }
+
+/// Lo que la estimación no ve, en una línea corta (Windows corta los
+/// tooltips de más de 127 caracteres).
+const TOOLTIP_SCOPE: &str = "Sin claude.ai, app de escritorio, móvil ni otro equipo";
 
 /// Dibuja el icono de la bandeja para el estado actual.
 fn tray_image(snapshot: &Snapshot, size: u32, show_number: bool) -> Option<Image<'static>> {
@@ -315,41 +351,33 @@ fn update_tray(app: &AppHandle, snapshot: &Snapshot) {
     }
 }
 
-/// Guarda el reinicio de la ventana de 5 h si ha cambiado, para que al
-/// volver a arrancar la app sepa si la ventana sigue abierta.
-fn persist_session_reset(state: &AppState) {
-    let reset = state.shared.session_reset_ms();
-    let mut persisted = lock(&state.persisted);
-    if reset.is_some() && reset != persisted.last_session_reset_ms {
-        persisted.last_session_reset_ms = reset;
-        let _ = state.store.save_state(&persisted);
-    }
-}
-
 /// Comprueba los umbrales de alerta y muestra una notificación por cada uno
 /// que se cruce por primera vez en su ventana.
 fn process_alerts(app: &AppHandle, snapshot: &Snapshot) {
-    let Some(SectionState::Ok { reading, .. }) = snapshot.get(&ProviderId::Subscription) else {
+    let Some(SectionState::Ok { reading, .. }) = snapshot.get(&ProviderId::Estimate) else {
         return;
     };
+    // La ventana de 5 h se identifica por su cierre; los 7 días, por la
+    // semana natural (no tienen reinicio).
+    let session_window = reading.metric("sessionTokens").and_then(|m| m.resets_at_ms);
+    let week_window = Some(alerts::week_window_id(now_ms()));
     let state = app.state::<AppState>();
     let thresholds = lock(&state.settings).alert_thresholds.clone();
     let mut to_show = Vec::new();
     {
         let mut persisted = lock(&state.persisted);
         let before = persisted.fired_alerts.clone();
-        for (limit, key) in [(Limit::Session, "session"), (Limit::Weekly, "weekly")] {
+        for (limit, key, window) in [
+            (Limit::Session, "session", session_window),
+            (Limit::Weekly, "weekly", week_window),
+        ] {
             let Some(metric) = reading.metric(key) else {
                 continue;
             };
             if let MetricValue::Percent(p) = metric.value {
-                if let Some(alert) = alerts::check(
-                    &mut persisted.fired_alerts,
-                    limit,
-                    p,
-                    metric.resets_at_ms,
-                    &thresholds,
-                ) {
+                if let Some(alert) =
+                    alerts::check(&mut persisted.fired_alerts, limit, p, window, &thresholds)
+                {
                     to_show.push(alert);
                 }
             }
@@ -597,8 +625,8 @@ fn show_window(app: &AppHandle, rect: Option<tauri::Rect>) {
     }
     let _ = window.show();
     let _ = window.set_focus();
-    // Al abrir la ventana se piden datos frescos. No fuerza la sonda si está
-    // en pausa, y el scheduler mantiene el mínimo de 60 s entre sondeos.
+    // Al abrir la ventana se piden datos frescos; el scheduler mantiene el
+    // mínimo de 60 s entre sondeos.
     app.state::<AppState>().refresh.notify_one();
 }
 
@@ -631,28 +659,28 @@ fn hide_window(window: &tauri::Window) {
 pub fn run() {
     let store = Store::new();
     let settings = store.load_settings();
-    let shared = Arc::new(Shared::default());
-
-    // Si la ventana de 5 h que se conocía al cerrar sigue abierta, se usa
-    // al arrancar: así la sonda puede empezar sin esperar actividad.
     let persisted = store.load_state();
-    if persisted
-        .last_session_reset_ms
-        .is_some_and(|r| r > now_ms())
-    {
-        shared.set_session_reset_ms(persisted.last_session_reset_ms);
-    }
+    let budgets = Arc::new(Budgets::default());
+    budgets.set(
+        settings.session_budget_tokens,
+        settings.weekly_budget_tokens,
+    );
 
+    // Un solo lector de los registros locales para la estimación y los tokens.
+    let scanner = shared_scanner(projects_dir());
     let providers: Vec<Arc<dyn Provider>> = vec![
-        Arc::new(SubscriptionProvider::new(Arc::clone(&shared))),
-        Arc::new(TokensProvider::new(Arc::clone(&shared))),
+        Arc::new(EstimateProvider::new(
+            Arc::clone(&scanner),
+            Arc::clone(&budgets),
+        )),
+        Arc::new(TokensProvider::new(scanner)),
         Arc::new(ApiProvider::new()),
     ];
     let scheduler = Scheduler::new(providers, settings.interval());
     let state = AppState {
         snapshot: Mutex::new(scheduler.initial_snapshot()),
         refresh: scheduler.refresh_handle(),
-        shared,
+        budgets,
         last_hidden: Mutex::new(None),
         last_main_position: Mutex::new(None),
         interval: scheduler.interval_handle(),
@@ -676,6 +704,7 @@ pub fn run() {
             refresh_now,
             get_settings,
             save_settings,
+            get_budget_suggestion,
             has_admin_key,
             set_admin_key,
             clear_admin_key,
@@ -782,7 +811,6 @@ pub fn run() {
                 let _ = handle.emit(SNAPSHOT_EVENT, &snapshot);
                 process_alerts(&handle, &snapshot);
                 let state = handle.state::<AppState>();
-                persist_session_reset(&state);
                 *lock(&state.snapshot) = snapshot;
             }));
             Ok(())
@@ -808,61 +836,64 @@ mod tests {
     use super::*;
     use providers::{Metric, Reading};
 
-    #[test]
-    fn tooltip_shows_session_percent() {
-        let mut snap = Snapshot::new();
-        snap.insert(
-            ProviderId::Subscription,
-            SectionState::Ok {
-                reading: Reading {
-                    metrics: vec![Metric {
-                        key: "session",
-                        label: "Sesión 5 h",
-                        value: MetricValue::Percent(41.6),
-                        resets_at_ms: None,
-                    }],
-                },
-                updated_at_ms: 0,
-            },
-        );
-        assert_eq!(tooltip_text(&snap), "Uso de Claude\nSesión 5 h: 42 %");
-    }
-
-    #[test]
-    fn tooltip_full_summary() {
-        let mut snap = Snapshot::new();
-        let metric = |key, value| Metric {
+    fn metric(key: &'static str, value: MetricValue) -> Metric {
+        Metric {
             key,
             label: "",
             value,
             resets_at_ms: None,
-        };
+        }
+    }
+
+    fn estimate(metrics: Vec<Metric>) -> Snapshot {
+        let mut snap = Snapshot::new();
         snap.insert(
-            ProviderId::Subscription,
+            ProviderId::Estimate,
             SectionState::Ok {
-                reading: Reading {
-                    metrics: vec![
-                        metric("session", MetricValue::Percent(88.0)),
-                        metric("weekly", MetricValue::Percent(64.4)),
-                    ],
-                },
+                reading: Reading::new(metrics),
                 updated_at_ms: 0,
             },
         );
-        snap.insert(
-            ProviderId::Tokens,
-            SectionState::Ok {
-                reading: Reading {
-                    metrics: vec![metric("total", MetricValue::Tokens(64_413_085))],
-                },
-                updated_at_ms: 0,
-            },
+        snap
+    }
+
+    #[test]
+    fn tooltip_with_budget_shows_percent_of_budget() {
+        let snap = estimate(vec![
+            metric("session", MetricValue::Percent(41.6)),
+            metric("sessionTokens", MetricValue::Tokens(812_494)),
+            metric("weekly", MetricValue::Percent(64.4)),
+            metric("weeklyTokens", MetricValue::Tokens(64_413_085)),
+        ]);
+        let text = tooltip_text(&snap);
+        assert_eq!(
+            text,
+            "Estimación\n5 h: 42 % de tu presupuesto\n7 días: 65 % de tu presupuesto\n\
+             Sin claude.ai, app de escritorio, móvil ni otro equipo"
         );
+        assert!(!text.contains("límite"));
+    }
+
+    #[test]
+    fn tooltip_without_budget_shows_tokens() {
+        let snap = estimate(vec![
+            metric("sessionTokens", MetricValue::Tokens(812_494)),
+            metric("weeklyTokens", MetricValue::Tokens(64_413_085)),
+        ]);
         assert_eq!(
             tooltip_text(&snap),
-            "Uso de Claude\nSesión 5 h: 88 %\nSemana: 65 %\nClaude Code: 64,4 M tokens"
+            "Estimación\n5 h: 812 mil tokens\n7 días: 64,4 M tokens\n\
+             Sin claude.ai, app de escritorio, móvil ni otro equipo"
         );
-        // Windows corta los tooltips de más de 128 caracteres.
+    }
+
+    #[test]
+    fn tooltip_fits_windows_limit() {
+        // Peor caso: tres cifras en los dos porcentajes.
+        let snap = estimate(vec![
+            metric("session", MetricValue::Percent(100.0)),
+            metric("weekly", MetricValue::Percent(100.0)),
+        ]);
         assert!(tooltip_text(&snap).chars().count() < 128);
     }
 
@@ -877,8 +908,11 @@ mod tests {
     #[test]
     fn tooltip_without_data() {
         let mut snap = Snapshot::new();
-        snap.insert(ProviderId::Subscription, SectionState::Pending);
-        assert_eq!(tooltip_text(&snap), "Uso de Claude\nSesión 5 h: sin datos");
+        snap.insert(ProviderId::Estimate, SectionState::Pending);
+        assert_eq!(
+            tooltip_text(&snap),
+            "Estimación\n5 h: sin datos\nSin claude.ai, app de escritorio, móvil ni otro equipo"
+        );
     }
 
     #[test]
